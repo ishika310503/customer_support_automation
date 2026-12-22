@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Dashboard · SupportPilot</title>
+<link rel="stylesheet" href="/static/app.css" />
+<style>
+  .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 14px; margin-bottom: 18px; }
+  .tile { position: relative; overflow: hidden; }
+  .tile .t-label { color: var(--text-2); font-size: 12.5px; font-weight: 500; }
+  .tile .t-value { font-size: 30px; font-weight: 700; letter-spacing: -.02em; margin-top: 6px; font-variant-numeric: tabular-nums; }
+  .tile .t-foot { font-size: 12px; color: var(--text-3); margin-top: 4px; display: flex; gap: 6px; align-items: center; }
+  .tile.hero { background: linear-gradient(135deg, var(--accent), #0891b2); color: #fff; border: none; }
+  .tile.hero .t-label, .tile.hero .t-foot { color: rgba(255,255,255,.8); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; margin-bottom: 16px; }
+  .wide { grid-column: 1 / -1; }
+  .tables { display: none; }
+  .show-tables .tables { display: block; }
+  .show-tables .charts { display: none; }
+  .pipeline { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+  .step { border: 1px dashed var(--border); border-radius: 10px; padding: 12px; }
+  .step b { display: block; font-size: 13px; margin-bottom: 2px; }
+  .step span { font-size: 12px; color: var(--text-2); }
+  .step .n { font-size: 11px; font-weight: 700; color: var(--accent); letter-spacing: .05em; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar" id="sidebar"></aside>
+  <main class="main" id="root">
+    <div class="page-head">
+      <div>
+        <h1>Support analytics</h1>
+        <p id="generated">Loading…</p>
+      </div>
+      <div class="actions">
+        <button class="btn" id="toggle">Show tables</button>
+        <button class="btn btn-primary" id="refresh">Refresh</button>
+      </div>
+    </div>
+
+    <section class="tiles" id="tiles"></section>
+
+    <section class="grid">
+      <div class="card wide"><h2>New tickets per day</h2><p class="card-sub">Last 14 days</p><div class="charts" id="daily"></div><div class="tables" id="daily-t"></div></div>
+      <div class="card"><h2>By category</h2><p class="card-sub">AI classification</p><div class="charts" id="category"></div><div class="tables" id="category-t"></div></div>
+      <div class="card"><h2>By priority</h2><p class="card-sub">After guardrail rules</p><div class="charts" id="priority"></div><div class="tables" id="priority-t"></div></div>
+      <div class="card"><h2>By status</h2><p class="card-sub">Ticket lifecycle</p><div class="charts" id="status"></div><div class="tables" id="status-t"></div></div>
+      <div class="card"><h2>Customer sentiment</h2><p class="card-sub">Detected on first message</p><div class="charts" id="sentiment"></div><div class="tables" id="sentiment-t"></div></div>
+    </section>
+
+    <section class="grid">
+      <div class="card">
+        <h2>Waiting for a human</h2>
+        <p class="card-sub">Handoffs nobody has claimed yet, oldest first</p>
+        <div id="handoffs"></div>
+      </div>
+      <div class="card">
+        <h2>How each ticket is handled</h2>
+        <p class="card-sub">Background worker pipeline</p>
+        <div class="pipeline">
+          <div class="step"><div class="n">01</div><b>Classify</b><span>Category, priority, sentiment, SLA</span></div>
+          <div class="step"><div class="n">02</div><b>Guardrails</b><span>Rules can only raise priority</span></div>
+          <div class="step"><div class="n">03</div><b>Retrieve</b><span>pgvector search over the KB</span></div>
+          <div class="step"><div class="n">04</div><b>Reply</b><span>Grounded answer + memory</span></div>
+          <div class="step"><div class="n">05</div><b>Hand off</b><span>Low confidence → human queue</span></div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+<div class="tip" id="tip"></div>
+
+<script src="/static/common.js"></script>
+<script>
+renderShell("dashboard");
+const NS = "http://www.w3.org/2000/svg";
+const tip = document.getElementById("tip");
+const ORDER = {
+  priority: ["urgent", "high", "medium", "low"],
+  status: ["open", "ai_responded", "awaiting_human", "human_assigned", "resolved"],
+  sentiment: ["angry", "negative", "neutral", "positive"],
+};
+
+function el(tag, attrs = {}, parent) {
+  const e = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+function showTip(evt, html) {
+  tip.innerHTML = html; tip.style.display = "block";
+  tip.style.left = `${evt.clientX + 14}px`; tip.style.top = `${evt.clientY + 14}px`;
+}
+const hideTip = () => { tip.style.display = "none"; };
+
+function table(container, rows, headers) {
+  container.innerHTML = rows.length
+    ? `<table><thead><tr><th>${headers[0]}</th><th style="text-align:right">${headers[1]}</th></tr></thead><tbody>` +
+      rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td class="num">${fmt(v)}</td></tr>`).join("") + "</tbody></table>"
+    : `<div class="empty">No data yet</div>`;
+}
+
+// Horizontal bars: single series, square baseline, 4px rounded data end, value at the end.
+function barChart(id, data, order) {
+  const container = document.getElementById(id);
+  let entries = Object.entries(data || {});
+  if (order) entries.sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0]));
+  else entries.sort((a, b) => b[1] - a[1]);
+  const total = entries.reduce((s, [, v]) => s + v, 0);
+  table(document.getElementById(`${id}-t`), entries.map(([k, v]) => [label(k), v]), ["Group", "Tickets"]);
+  container.innerHTML = "";
+  if (!entries.length) { container.innerHTML = `<div class="empty">No data yet</div>`; return; }
+
+  const W = Math.max(container.clientWidth, 300), labelW = 118, valueW = 40, rowH = 30, barH = 14;
+  const max = Math.max(...entries.map(([, v]) => v), 1);
+  const svg = el("svg", { class: "chart", viewBox: `0 0 ${W} ${entries.length * rowH}`, role: "img", "aria-label": id }, container);
+  entries.forEach(([k, v], i) => {
+    const y = i * rowH, w = Math.max(((W - labelW - valueW) * v) / max, 2), x0 = labelW, yb = y + (rowH - barH) / 2, r = Math.min(4, w / 2);
+    el("text", { x: 0, y: y + rowH / 2 + 4 }, svg).textContent = label(k);
+    el("rect", { x: x0, y: yb, width: W - labelW - valueW, height: barH, rx: 4, fill: "var(--grid)" }, svg);
+    el("path", {
+      d: `M${x0},${yb} H${x0 + w - r} Q${x0 + w},${yb} ${x0 + w},${yb + r} V${yb + barH - r} Q${x0 + w},${yb + barH} ${x0 + w - r},${yb + barH} H${x0} Z`,
+      fill: "var(--series-1)",
+    }, svg);
+    el("text", { x: W - valueW + 8, y: y + rowH / 2 + 4, class: "val" }, svg).textContent = fmt(v);
+    const hit = el("rect", { x: 0, y, width: W, height: rowH, fill: "transparent" }, svg);
+    hit.addEventListener("mousemove", e => showTip(e, `<b>${esc(label(k))}</b><br>${fmt(v)} tickets · ${total ? ((v / total) * 100).toFixed(1) : 0}%`));
+    hit.addEventListener("mouseleave", hideTip);
+  });
+}
+
+// Area/line chart with crosshair + tooltip.
+function lineChart(id, points) {
+  const container = document.getElementById(id);
+  table(document.getElementById(`${id}-t`), points.map(p => [p.date, p.tickets]), ["Date", "Tickets"]);
+  container.innerHTML = "";
+  const W = Math.max(container.clientWidth, 400), H = 230, m = { l: 34, r: 12, t: 12, b: 26 };
+  const max = Math.max(...points.map(p => p.tickets), 1);
+  const niceMax = Math.ceil(max / 4) * 4 || 4;
+  const x = i => m.l + (i * (W - m.l - m.r)) / Math.max(points.length - 1, 1);
+  const y = v => H - m.b - (v * (H - m.t - m.b)) / niceMax;
+  const svg = el("svg", { class: "chart", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "New tickets per day" }, container);
+  const defs = el("defs", {}, svg);
+  const grad = el("linearGradient", { id: "area", x1: 0, x2: 0, y1: 0, y2: 1 }, defs);
+  el("stop", { offset: "0%", "stop-color": "var(--series-1)", "stop-opacity": .22 }, grad);
+  el("stop", { offset: "100%", "stop-color": "var(--series-1)", "stop-opacity": 0 }, grad);
+  for (let i = 0; i <= 4; i++) {
+    const v = (niceMax / 4) * i;
+    el("line", { x1: m.l, x2: W - m.r, y1: y(v), y2: y(v), stroke: "var(--grid)", "stroke-width": 1 }, svg);
+    el("text", { x: m.l - 8, y: y(v) + 4, "text-anchor": "end" }, svg).textContent = fmt(v);
+  }
+  points.forEach((p, i) => {
+    if (i % 2 === 0 || i === points.length - 1)
+      el("text", { x: x(i), y: H - 6, "text-anchor": "middle" }, svg).textContent =
+        new Date(p.date + "T00:00").toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  });
+  const line = points.map((p, i) => `${i ? "L" : "M"}${x(i)},${y(p.tickets)}`).join(" ");
+  el("path", { d: `${line} L${x(points.length - 1)},${y(0)} L${x(0)},${y(0)} Z`, fill: "url(#area)" }, svg);
+  el("path", { d: line, fill: "none", stroke: "var(--series-1)", "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }, svg);
+  const cross = el("line", { y1: m.t, y2: H - m.b, stroke: "var(--text-3)", "stroke-width": 1, "stroke-dasharray": "3 3", visibility: "hidden" }, svg);
+  const dot = el("circle", { r: 5, fill: "var(--series-1)", stroke: "var(--surface)", "stroke-width": 2, visibility: "hidden" }, svg);
+  const hit = el("rect", { x: m.l, y: m.t, width: W - m.l - m.r, height: H - m.t - m.b, fill: "transparent" }, svg);
+  hit.addEventListener("mousemove", e => {
+    const box = svg.getBoundingClientRect();
+    const sx = ((e.clientX - box.left) / box.width) * W;
+    const i = Math.max(0, Math.min(points.length - 1, Math.round(((sx - m.l) / (W - m.l - m.r)) * (points.length - 1))));
+    const p = points[i];
+    cross.setAttribute("x1", x(i)); cross.setAttribute("x2", x(i)); cross.setAttribute("visibility", "visible");
+    dot.setAttribute("cx", x(i)); dot.setAttribute("cy", y(p.tickets)); dot.setAttribute("visibility", "visible");
+    showTip(e, `<b>${p.date}</b><br>${fmt(p.tickets)} new tickets`);
+  });
+  hit.addEventListener("mouseleave", () => { cross.setAttribute("visibility", "hidden"); dot.setAttribute("visibility", "hidden"); hideTip(); });
+}
+
+function tiles(s) {
+  const mins = s.avg_first_response_seconds == null ? "–" : s.avg_first_response_seconds < 60 ? `${s.avg_first_response_seconds}s` : `${(s.avg_first_response_seconds / 60).toFixed(1)}m`;
+  const items = [
+    { label: "Answered by AI", value: pct(s.ai_answered_rate), foot: `${fmt(s.ai_answered)} tickets with no human needed`, hero: true },
+    { label: "AI resolution rate", value: pct(s.ai_resolution_rate), foot: "Of resolved tickets, closed by AI" },
+    { label: "Total tickets", value: fmt(s.total_tickets), foot: `${fmt(s.open_tickets)} still open` },
+    { label: "Handoff rate", value: pct(s.handoff_rate), foot: "Escalated to an agent" },
+    { label: "Avg first response", value: mins, foot: "Time to first reply" },
+    { label: "Avg resolution", value: s.avg_resolution_hours == null ? "–" : `${s.avg_resolution_hours}h`, foot: "Created → resolved" },
+    { label: "Avg AI confidence", value: s.avg_ai_confidence == null ? "–" : s.avg_ai_confidence.toFixed(2), foot: "Self-reported, 0–1" },
+    { label: "Pending handoffs", value: fmt(s.pending_handoffs),
+      foot: s.pending_handoffs ? '<span class="badge b-warning">Needs an agent</span>' : '<span class="badge b-good">Queue clear</span>' },
+    { label: "SLA breaches", value: fmt(s.sla_breaches),
+      foot: s.sla_breaches ? '<span class="badge b-critical">Breached</span>' : '<span class="badge b-good">On track</span>' },
+  ];
+  document.getElementById("tiles").innerHTML = items.map(t =>
+    `<div class="card tile ${t.hero ? "hero" : ""}"><div class="t-label">${t.label}</div><div class="t-value">${t.value}</div><div class="t-foot">${t.foot}</div></div>`).join("");
+}
+
+async function loadHandoffs() {
+  const rows = await api("/api/handoffs?status=pending");
+  document.getElementById("handoffs").innerHTML = rows.length
+    ? `<table><thead><tr><th>Ticket</th><th>Reason</th><th>Waiting</th></tr></thead><tbody>` +
+      rows.map(h => `<tr class="clickable" onclick="location.href='/inbox#${h.ticket_id}'"><td><b>#${h.ticket_id}</b></td><td>${esc(h.reason)}</td><td class="muted">${timeAgo(h.created_at)}</td></tr>`).join("") +
+      "</tbody></table>"
+    : `<div class="empty">No tickets waiting for a human 🎉</div>`;
+}
+
+async function load(refresh = false) {
+  const s = await api(`/api/analytics/summary${refresh ? "?refresh=true" : ""}`);
+  document.getElementById("generated").textContent = `Live metrics from PostgreSQL, cached in Redis · updated ${timeAgo(s.generated_at)}`;
+  tiles(s);
+  lineChart("daily", s.daily_tickets);
+  barChart("category", s.by_category);
+  barChart("priority", s.by_priority, ORDER.priority);
+  barChart("status", s.by_status, ORDER.status);
+  barChart("sentiment", s.by_sentiment, ORDER.sentiment);
+  await loadHandoffs();
+}
+
+document.getElementById("refresh").onclick = () => load(true).then(() => toast("Metrics refreshed"));
+document.getElementById("toggle").onclick = e => {
+  const on = document.getElementById("root").classList.toggle("show-tables");
+  e.target.textContent = on ? "Show charts" : "Show tables";
+};
+load();
+setInterval(load, 60000);
+let rt; window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(load, 200); });
+</script>
+</body>
+</html>

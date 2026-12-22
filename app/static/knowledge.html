@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Knowledge Base · SupportPilot</title>
+<link rel="stylesheet" href="/static/app.css" />
+<style>
+  .kb { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+  .search { display: flex; gap: 8px; }
+  .result { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; margin-top: 10px; }
+  .result-head { display: flex; justify-content: space-between; gap: 10px; align-items: center; margin-bottom: 6px; }
+  .result-head b { font-size: 13.5px; }
+  .score { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .score .bar { width: 80px; height: 6px; background: var(--grid); border-radius: 3px; overflow: hidden; }
+  .score .bar i { display: block; height: 100%; background: var(--series-1); }
+  .result p { margin: 0; font-size: 13px; color: var(--text-2); white-space: pre-wrap; max-height: 7.5em; overflow: hidden; }
+  .how { font-size: 12.5px; color: var(--text-2); background: var(--surface-2); border-radius: 10px; padding: 10px 12px; margin-bottom: 14px; }
+  @media (max-width: 1000px) { .kb { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar" id="sidebar"></aside>
+  <main class="main">
+    <div class="page-head">
+      <div>
+        <h1>Knowledge base</h1>
+        <p>Articles the AI uses to ground its answers (retrieval-augmented generation).</p>
+      </div>
+    </div>
+
+    <div class="kb">
+      <div>
+        <div class="card">
+          <h2>Test retrieval</h2>
+          <p class="card-sub">See which chunks the AI would get for a customer question</p>
+          <form class="search" id="search">
+            <input id="q" placeholder="e.g. I never got the password reset email" />
+            <button class="btn btn-primary">Search</button>
+          </form>
+          <div id="results"></div>
+        </div>
+        <div class="card" style="margin-top:16px">
+          <h2>Articles</h2>
+          <div id="docs"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Add an article</h2>
+        <div class="how">Saving queues a background job that splits the article into chunks, embeds each chunk and stores the vectors in PostgreSQL (pgvector).</div>
+        <form id="add">
+          <div class="field"><label>Title</label><input name="title" required placeholder="Returns and exchanges" /></div>
+          <div class="field"><label>Source URL (optional)</label><input name="source" placeholder="help-center/returns" /></div>
+          <div class="field"><label>Content</label><textarea name="content" required style="min-height:220px" placeholder="Paste the article text…"></textarea></div>
+          <button class="btn btn-primary" type="submit">Add and index</button>
+        </form>
+      </div>
+    </div>
+  </main>
+</div>
+
+<script src="/static/common.js"></script>
+<script>
+renderShell("kb");
+
+async function loadDocs() {
+  const docs = await api("/api/knowledge");
+  document.getElementById("docs").innerHTML = docs.length ? `
+    <table><thead><tr><th>Title</th><th>Status</th><th>Added</th><th></th></tr></thead><tbody>
+    ${docs.map(d => `<tr>
+      <td><b>${esc(d.title)}</b>${d.source ? `<div class="small muted">${esc(d.source)}</div>` : ""}</td>
+      <td>${d.indexed ? '<span class="badge b-good">Indexed</span>' : '<span class="badge b-warning">Indexing…</span>'}</td>
+      <td class="muted">${timeAgo(d.created_at)}</td>
+      <td><button class="btn btn-sm btn-danger" onclick="del(${d.id})">Delete</button></td>
+    </tr>`).join("")}</tbody></table>` : `<div class="empty">No articles yet</div>`;
+  if (docs.some(d => !d.indexed)) setTimeout(loadDocs, 1500);
+}
+
+async function del(id) {
+  if (!confirm("Delete this article and its embeddings?")) return;
+  await api(`/api/knowledge/${id}`, { method: "DELETE" });
+  toast("Article deleted");
+  loadDocs();
+}
+
+document.getElementById("search").onsubmit = async e => {
+  e.preventDefault();
+  const q = document.getElementById("q").value.trim();
+  if (!q) return;
+  const results = await api(`/api/knowledge/search?q=${encodeURIComponent(q)}&k=5`);
+  document.getElementById("results").innerHTML = results.length ? results.map((r, i) => `
+    <div class="result">
+      <div class="result-head"><b>${i + 1}. ${esc(r.title)}</b>
+        <span class="score"><span class="bar"><i style="width:${Math.max(0, Math.min(100, r.score * 100))}%"></i></span>${r.score.toFixed(3)}</span></div>
+      <p>${esc(r.content)}</p>
+    </div>`).join("") : `<div class="empty">No matching chunks</div>`;
+};
+
+document.getElementById("add").onsubmit = async e => {
+  e.preventDefault();
+  const data = Object.fromEntries(new FormData(e.target));
+  if (!data.source) delete data.source;
+  try {
+    await api("/api/knowledge", { method: "POST", body: data });
+    e.target.reset();
+    toast("Article queued for indexing");
+    loadDocs();
+  } catch (err) { toast(`Error: ${err.message}`); }
+};
+loadDocs();
+const preset = new URLSearchParams(location.search).get("q");
+if (preset) { document.getElementById("q").value = preset; document.getElementById("search").requestSubmit(); }
+</script>
+</body>
+</html>
